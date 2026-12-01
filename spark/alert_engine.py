@@ -5,7 +5,7 @@
 实时作业已经写好的表 —— 这样它和实时链路解耦，实时作业停了它照样能发现并报警。
 
   P1 流作业停止      rt_batch_log 超过 15 秒没有新批（3 个触发周期）
-  P1 采集中断        rt_sync_state 的数据时钟 30 秒没往前走（管道还活着才算）
+  P1 采集中断        rt_sync_state 的数据时钟 3 个轮询间隔没往前走（10 秒一轮即 30 秒，管道还活着才算）
   P1 应急代码        ads_latest_position 出现 squawk 7500/7600/7700，同一航段同一代码只报一次
   P2 实时卡片超时    ads_latest_position 的新鲜度超过 30 秒并持续 1 分钟
   P2 微批积压        最近 3 个有数据的批耗时都超过 5 秒
@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 
 import psycopg2
 import psycopg2.extras
+from completeness import COLLECT_STOP_ROUNDS
 
 PG_DSN = os.getenv(
     "ALERT_PG_DSN",
@@ -46,7 +47,10 @@ COOLDOWN_MIN = int(os.getenv("ALERT_COOLDOWN_MIN", "30"))
 
 # 阈值（和 requirements.md 的告警规则一致，改这里要同步文档）
 PIPELINE_STALL_S = 15       # 流作业连续 3 个触发周期（5 秒 × 3）没有进度
-COLLECT_STALL_S = 30        # 连续 30 秒（3 轮）没有新快照
+# 连续 3 轮没有新快照 = 停采，和 dq_checks 的停采判定同一个条件。轮询间隔由 docker-compose
+# 从 .env 的 POLL_INTERVAL 传进 spark 容器；写死 30 秒的话，30 秒轮询时每轮都会误报
+POLL_INTERVAL_S = int(os.getenv("DQ_POLL_INTERVAL", "10"))
+COLLECT_STALL_S = COLLECT_STOP_ROUNDS * POLL_INTERVAL_S
 CARD_STALE_S = 30.0         # 实时卡片新鲜度超过它……
 CARD_STALE_HOLD_S = 60      # ……并持续这么久才报
 BACKLOG_BATCHES = 3         # 连续几个批超时才报积压

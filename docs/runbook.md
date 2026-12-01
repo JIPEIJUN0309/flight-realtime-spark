@@ -9,7 +9,7 @@
 - 启动采集器：`python ingestion/opensky_producer.py`
 - 启动实时作业（M3 起一个作业写完 ODS、状态明细、起降事件、航段、最新状态和 PostgreSQL）：`docker exec -it spark /opt/spark/bin/spark-submit --driver-memory 2g /opt/spark/work-dir/jobs/rt_pipeline.py`
 - 不要再同时开 `ods_bronze.py`、`dwd_state.py`、`dwd_event_leg.py` 的常驻流：它们会重复写同几张表（`ods_bronze.py` 是直接追加，会让同一条消息进 bronze 两次）
-- 收工：Ctrl+C 停掉采集器和实时作业，再 `docker compose stop`。不演示时把 `.env` 的 `POLL_INTERVAL` 改回 30
+- 收工：Ctrl+C 停掉采集器和实时作业，再 `docker compose stop`。不演示时把 `.env` 的 `POLL_INTERVAL` 改回 30，然后 `docker compose up -d spark` 重建容器，再重启告警引擎
 
 ### 看板
 
@@ -98,7 +98,7 @@ Airflow：
 
 - 手动跑一段：`docker exec -it spark /opt/spark/bin/spark-submit /opt/spark/work-dir/jobs/dq_checks.py --start "2026-10-20 00:00" --end "2026-10-20 06:00"`。不加 `--fail-on-strong` 时只记录、不失败，排查用这个
 - 结果：Delta 的 `/data/delta/dq_result`（按天分区，保留历史），PostgreSQL 的 `dq_result`（每次覆盖，给告警引擎和看板查）
-- 完整性规则的分母按 `DQ_POLL_INTERVAL` 算：`docker-compose.yml` 已经从 `.env` 的 `POLL_INTERVAL` 把它传进容器，改采集频率只要改 `.env` 一个地方；采集范围改了同步 `BBOX_*`
+- 完整性规则的分母按 `DQ_POLL_INTERVAL` 算：`docker-compose.yml` 已经从 `.env` 的 `POLL_INTERVAL` 把它传进容器，改采集频率只要改 `.env` 一个地方；采集范围改了同步 `BBOX_*`。改完 `.env` 要 `docker compose up -d spark` 重建容器才生效（`restart` 不会重新读环境变量），再重启告警引擎；停采时段（相邻两张快照相隔超过 3 个轮询间隔）不计入应收，detail 写停采几段、共几分钟，整段停采时这条不写结果
 - 某条弱规则一直不过：先看 `detail` 里的数字，再对照 `docs/requirements.md` 的阈值；调阈值属于改口径，先改文档
 
 告警引擎（`alert_engine.py`）是一个常驻的 Python 进程，每 15 秒查一次 PostgreSQL：
@@ -114,7 +114,7 @@ docker exec spark pkill -f alert_engine.py                                  # �
 - 应急代码告警不自动关闭：确认后执行 `docker exec spark python3 /opt/spark/work-dir/jobs/alert_engine.py --ack <告警编号>`，下一轮会标成已恢复；同一航段同一个代码在整个历史里只推一次
 - 告警记录：`SELECT * FROM alert_event ORDER BY fired_at DESC LIMIT 20`；未恢复的告警 `cleared_at IS NULL`
 - 规则和阈值见 `docs/requirements.md`「告警规则」，代码里的常量在 `spark/alert_engine.py` 顶部
-- 演练采集中断：停掉采集器约 40 秒（`Ctrl+C` 或 `Stop-Process`），引擎在 30 秒后写一条 P1「采集中断」；恢复采集后下一轮自动写 `cleared_at`
+- 演练采集中断：停掉采集器约 40 秒（`Ctrl+C` 或 `Stop-Process`），引擎在 3 个轮询间隔（10 秒一轮即 30 秒）后写一条 P1「采集中断」；恢复采集后下一轮自动写 `cleared_at`；批链路不受影响，之后的质量门禁照常通过
 
 ## 故障场景
 
@@ -129,8 +129,9 @@ docker exec spark pkill -f alert_engine.py                                  # �
 ### 2. 采集中断（断网或 429 限流）
 
 - 现象：Grafana 卡片不再更新；处理延迟和新鲜度停住；告警引擎收到 P1「采集中断」
-- 定位：`docker exec postgres psql -U flight -d flightdb -c "SELECT now()-data_clock FROM rt_sync_state"`，超过 30 秒说明没有新快照；再看采集器日志里的 429 或请求异常
+- 定位：`docker exec postgres psql -U flight -d flightdb -c "SELECT now()-data_clock FROM rt_sync_state"`，超过 3 个轮询间隔（10 秒一轮即 30 秒）说明没有新快照；再看采集器日志里的 429 或请求异常
 - 恢复：重启采集器（或等额度恢复）。Kafka 里的积压会在恢复后的下一批被追上
+- 批链路：停采时段不计入完整率，门禁照常通过，统计偏少（2026-10-26 起）
 - 验证标准：约 30 秒时收到 P1 告警，恢复后告警自动关闭，数据自动续上
 - 演练记录：2026-10-21 07:33:09 停采集器，**07:33:42 写入 P1**（33 秒），07:33:47 重启采集器，**07:33:57 自动关闭**（10 秒）
 

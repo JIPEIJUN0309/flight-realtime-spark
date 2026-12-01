@@ -6,7 +6,7 @@
 
 10 条规则来自 docs/requirements.md「数据质量规则」，代码里的 code 和文档一一对应：
 
-  snapshot_completeness   快照完整性：区间实收轮次 ÷ 应收轮次
+  snapshot_completeness   快照完整性：区间实收轮次 ÷ 应收轮次（停采时段不计）
   state_key_unique        状态主键唯一 (icao24, event_time)
   event_key_unique        事件主键唯一 (icao24, event_time, event_type)
   coords_in_bbox          坐标在采集范围内
@@ -25,6 +25,12 @@
   收了多少轮是确定的，收了多少行要看当时天上几架飞机。
   分母按配置的轮询间隔算，改采集频率时用环境变量 DQ_POLL_INTERVAL 同步。
 
+★ 为什么停采时段不算进应收轮次（2026-10-26 起，docs/decisions/0008）
+  相邻两张快照相隔超过 3 轮（10 秒一轮即 30 秒）就是停采，和 P1 采集中断同一个条件。
+  停采由 P1 告警；这条规则只管"采集器在跑却丢轮"。否则停 10 分钟，之后 75 分钟的
+  批任务都会被挡住（一次检查的区间是 75 分钟），每天按额度停采时还会整天失败。
+  代价：停采覆盖的窗口照常发布，统计偏少。
+
 ★ 为什么强规则只挡住"发布"，不删数据
   质量规则的作用是让下游别拿坏数据做决策，不是把已经落地的明细删掉。
   明细留着，修好之后重跑这一段就能把 ADS 补回来（见 runbook 的批链路一节）。
@@ -36,6 +42,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
+from completeness import COLLECT_STOP_ROUNDS, TS_FMT, completeness_stats, epoch_s
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -141,17 +148,27 @@ def _exists(spark: SparkSession, path: str) -> bool:
 #  每条规则返回一个 (passed, metric, threshold, detail) 或 None（不适用）
 # ================================================================
 def check_completeness(spark, start, end):
-    """区间实收轮次 ÷ 应收轮次。返回两条：强（90%）和弱（99%）。"""
+    """区间实收轮次 ÷ 应收轮次，停采时段不计入应收。
+
+    返回强（90%）和弱（99%）两条；整段停采时返回 None（不适用）。
+    """
     if not _exists(spark, BRONZE_PATH):
         return []
-    rounds = (spark.read.format("delta").load(BRONZE_PATH)
-              .where(_range("event_time", start, end))
-              .select("event_time").distinct().count())
-    seconds = (datetime.strptime(end, "%Y-%m-%d %H:%M:%S")
-               - datetime.strptime(start, "%Y-%m-%d %H:%M:%S")).total_seconds()
-    expected = max(1, int(seconds // POLL_INTERVAL_S))
-    ratio = rounds / expected
-    detail = f"实收 {rounds} 轮 / 应收 {expected} 轮（每 {POLL_INTERVAL_S} 秒一轮）"
+    # 区间前后各多读 3 轮：判断区间两头是不是停采（下一张只是还没进湖，不算停采）
+    margin = timedelta(seconds=COLLECT_STOP_ROUNDS * POLL_INTERVAL_S)
+    lo = (datetime.strptime(start, TS_FMT) - margin).strftime(TS_FMT)
+    hi = (datetime.strptime(end, TS_FMT) + margin).strftime(TS_FMT)
+    times = [r[0] for r in (
+        spark.read.format("delta").load(BRONZE_PATH)
+        .where(f"event_time >= TIMESTAMP '{lo}' AND event_time <= TIMESTAMP '{hi}'")
+        .select(F.col("event_time").cast("long")).distinct().collect())]
+    received, expected, stops, stopped = completeness_stats(
+        times, epoch_s(start), epoch_s(end), POLL_INTERVAL_S)
+    if expected == 0:
+        return None   # 整段停采：不适用，停采由 P1 采集中断告警
+    ratio = received / expected
+    detail = f"实收 {received} 轮 / 应收 {expected} 轮（每 {POLL_INTERVAL_S} 秒一轮"
+    detail += f"；停采 {stops} 段共 {stopped / 60:.1f} 分钟不计）" if stops else "）"
     return [
         ("strong", ratio >= COMPLETENESS_STRONG, ratio, COMPLETENESS_STRONG, detail),
         ("weak", ratio >= COMPLETENESS_WEAK, ratio, COMPLETENESS_WEAK, detail),

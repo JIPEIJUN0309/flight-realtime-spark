@@ -169,7 +169,7 @@ One subtlety worth recording: comparing a *full-history rebuild* against a *sing
 
 ### 6. Quality Gate and Alerting — Measured
 
-The batch chain is gated: `dq_checks` runs between DWS and ADS, writes nine rule results to `dq_result` (Delta for history, PostgreSQL for the dashboards) and exits non-zero on a strong-rule failure, so Airflow never reaches `ads_export`. For a two-hour window the gate passed with completeness 715/720 = 99.3%, no duplicate keys, no out-of-bbox coordinates, a 0.15% filter rate, and every landed leg matched by a landing event.
+The batch chain is gated: `dq_checks` runs between DWS and ADS, writes nine rule results to `dq_result` (Delta for history, PostgreSQL for the dashboards) and exits non-zero on a strong-rule failure, so Airflow never reaches `ads_export`. For a two-hour window the gate passed with completeness 715/720 = 99.3%, no duplicate keys, no out-of-bbox coordinates, a 0.15% filter rate, and every landed leg matched by a landing event. Snapshot completeness excludes collector-off periods (gaps longer than three polling intervals, the same condition as the P1 collection alert), so a stopped collector raises P1 only and does not block publishing.
 
 The alert engine polls the serving layer every 15 seconds. Measured drill:
 
@@ -404,6 +404,7 @@ Real problems encountered and fixed during development.
 - The anomaly feature extraction (ml_features.py) and scoring (ml_score.py) still scan the full state detail on every batch rather than the current interval plus a lookback window, so they get slower as history grows; the batch path itself is interval-scoped.
 - The alert engine runs as a plain polling process. It is restart-safe (alerts are stored in PostgreSQL) but it is not clustered: running two instances would double-notify unless the dedupe table is used as the lock.
 - The statistics dashboard refresh is limited by the 15-minute batch chain, so the hourly and traffic panels lag the live cards by up to one DAG interval.
+- Collector-off periods are excluded from snapshot completeness, so 5-minute windows and hours that overlap a stop are published with undercounted movements and are not flagged on the dashboards.
 - Per-batch latency missed its 5-second target at acceptance (P50 5.6 s / P95 6.2 s, 97.5% of batches over 5 s) and met it after raising the codegen cache (2026-10-23 re-test: P50 3.9 s / P95 4.3 s, 0.3% over 5 s). The margin still thins on traffic spikes — one 14k-record catch-up batch took 9.7 s — so the backlog alert threshold stays tied to the 10-second processing-latency SLA rather than to the 5-second trigger interval.
 
 ---
