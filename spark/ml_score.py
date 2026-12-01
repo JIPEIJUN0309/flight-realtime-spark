@@ -16,8 +16,8 @@
       那 623 条一样，赖着一批按旧标准产生的脏数据。
     - write_to_pg：结果落 PostgreSQL，Grafana 直接查。
 
-  产出表 ads_ml_anomaly 和现有的 ads_flight_alert 是同一时间轴上的两套判断，
-  在 Grafana 里并排放，就是"规则 vs 模型"的对比面板。
+  产出表 ads_ml_anomaly 和现有的 ads_flight_alert 是同一时间轴上的两套判断；
+  看板默认没有对比面板，要对比就在 SQL 里按窗口 join 两张表。
 """
 
 from __future__ import annotations

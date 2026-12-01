@@ -8,7 +8,7 @@
   P1 采集中断        rt_sync_state 的数据时钟 3 个轮询间隔没往前走（10 秒一轮即 30 秒，管道还活着才算）
   P1 应急代码        ads_latest_position 出现 squawk 7500/7600/7700，同一航段同一代码只报一次
   P2 实时卡片超时    ads_latest_position 的新鲜度超过 30 秒并持续 1 分钟
-  P2 微批积压        最近 3 个有数据的批耗时都超过 5 秒
+  P2 微批积压        最近 3 个有数据的批耗时都超过 8 秒（ALERT_BACKLOG_MS）
   P2 质量强规则失败  dq_result 最近一次检查里有强规则没过
 
 去重和冷却：同一个 alert_key 在未恢复前只记一行、只推一次；恢复后写 cleared_at；

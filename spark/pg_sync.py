@@ -43,7 +43,7 @@ from latest_position import APPROACH, CURRENT_WINDOW_S, DEPARTURE
 PG_URL = os.getenv("PG_URL", "jdbc:postgresql://postgres:5432/flightdb")
 PG_USER = os.getenv("PG_USER", "flight")
 PG_PASSWORD = os.getenv("PG_PASSWORD", "flight123")
-# Grafana 用的只读账号：只能读实时表和视图，看不到同库里 Metabase 自己的表
+# Grafana 用的只读账号：只能读实时表和统计表，写不了服务层
 READER_ROLE = os.getenv("PG_READER_ROLE", "grafana_ro")
 READER_PASSWORD = os.getenv("PG_READER_PASSWORD", "grafana_ro")
 

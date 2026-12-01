@@ -92,6 +92,21 @@ Airflow：
 - 补数：`docker exec flight-airflow-scheduler airflow dags backfill flight_batch_pipeline --start-date 2026-10-20 --end-date 2026-10-21`（容器名以 `docker-compose.airflow.yml` 为准），每个区间单独跑一次，互不影响
 - 同一时间只跑一条链（`max_active_runs=1`），失败重试 1 次、间隔 2 分钟
 
+### Delta 维护
+
+`delta_maintenance.py` 每天跑一次：`VACUUM` 清 7 天前重写型表留下的物理文件，`OPTIMIZE` 把 bronze、状态明细、起降事件的小文件合并成大文件（M8）。不维护的话表体积和文件数一直涨，读表越来越慢。
+
+- 调度：`flight_maintenance` DAG 每天 02:30 UTC（北京时间 10:30）跑，欧洲空域流量最低的时段；和批链路分开，失败不影响看板，第二天再跑
+- **新 DAG 默认暂停**，要在 Airflow 里手动启用一次：`docker exec flight-airflow-scheduler airflow dags unpause flight_maintenance`
+- 手动跑（先看跑得通再交给调度）：
+  ```
+  docker exec -it spark /opt/spark/bin/spark-submit /opt/spark/work-dir/jobs/delta_maintenance.py
+  ```
+  只清物理文件 / 只合并小文件 / 换保留时长 / 只处理一张表：`--vacuum-only`、`--optimize-only`、`--retain-hours 72`、`--table dwd_flight_leg`
+- `OPTIMIZE` 只重写小于 `spark.databricks.delta.optimize.minFileSize`（64 MB）的文件：不设的话第二次 OPTIMIZE 会把上次合并好的大文件一起重写，设了以后只合并新产生的小文件
+- 保留期不要低于读表的最长回溯窗口（默认 168 小时 = 7 天），否则正在补数的作业会读不到文件
+- 第一次跑完把航段、最新状态表的文件数和体积记进验收记录，之后按需复查
+
 ### 质量门禁与告警
 
 质量检查（`dq_checks.py`）放在 DWS 之后、ADS 之前，强规则失败时任务退出码 1，Airflow 停在这一步，这一段的 ADS 不发布（看板保留上一版）。

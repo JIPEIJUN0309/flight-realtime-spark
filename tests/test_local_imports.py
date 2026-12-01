@@ -17,6 +17,9 @@ from pathlib import Path
 import pytest
 
 SPARK_DIR = Path(__file__).resolve().parent.parent / "spark"
+if not SPARK_DIR.is_dir():
+    # spark 容器里只挂了 jobs/ 和 dim/，仓库布局不存在时退到容器里的路径（和 conftest 一样）
+    SPARK_DIR = Path("/opt/spark/work-dir/jobs")
 
 
 def defined_names(path: Path) -> set[str]:
@@ -43,6 +46,7 @@ def defined_names(path: Path) -> set[str]:
 
 def test_local_imports_resolve() -> None:
     modules = {p.stem: p for p in SPARK_DIR.glob("*.py")}
+    assert modules, f"没找到作业代码：{SPARK_DIR}"      # 路径退错了会让这条检查静默通过
     cache = {name: defined_names(path) for name, path in modules.items()}
 
     missing: list[str] = []

@@ -1,6 +1,7 @@
 """
 pg_sync 的测试：建表与只读账号、旧表结构自动替换、CSV 往返不丢值、微批 upsert 与同步序号、
 事件只插入、全量对齐删掉湖里没有的行、数据时钟只往后走、进近口径（三类样本只有低空下降计入）、
+空闲心跳（onQueryIdle 写进事务并提交，别的连接立刻读得到）、
 原子性：并发读者看不到半批，而非事务写入会被探针抓到。
 
 需要一个 PostgreSQL（测试会新建并在结束时删掉 PG_TEST_URL 指向的库，库名必须以 _test 结尾），
@@ -281,6 +282,43 @@ def test_current_view_counts_only_low_descending_as_approach(spark, pg, fresh):
                      "far": ("false", "false"), "dep": ("false", "true"), "nullvr": ("false", "false")}
     assert pg.query("SELECT count(*) FILTER (WHERE is_approach) FROM rt_current_position "
                     "WHERE near_airport_iata = 'ZRH'") == [("1",)]
+
+
+# ================================================================
+#  空闲心跳（M1）
+# ================================================================
+def test_idle_heartbeat_is_committed(spark, pg, fresh):
+    """没有新数据时 onQueryIdle 写的心跳必须提交。
+
+    连接不开自动提交：以前心跳只 execute 没进事务，写进去就悬着，别的连接读不到，
+    告警引擎照样把"采集中断"报成"流作业停止"（项目报告 M1）。
+    """
+    pytest.importorskip("delta")                  # rt_pipeline 依赖 Delta，没有就跳过
+    from rt_pipeline import BatchLogListener
+
+    with pg.transaction():
+        pg.execute("CREATE TABLE IF NOT EXISTS rt_heartbeat ("
+                   "id int PRIMARY KEY, beat_at timestamptz NOT NULL)")
+        pg.execute("TRUNCATE rt_heartbeat")
+
+    listener = BatchLogListener(spark, {})        # 构造时不连库，换成测试库的连接
+    listener.client = PgClient(spark, url=PG_TEST_URL, user=PG_TEST_USER,
+                               password=PG_TEST_PASSWORD, app="rt_pipeline_log")
+    reader = PgClient(spark, url=PG_TEST_URL, user=PG_TEST_USER, password=PG_TEST_PASSWORD,
+                      autocommit=True)
+    try:
+        listener.onQueryIdle(None)
+        listener.onQueryIdle(None)                # 心跳是 upsert：写多少次都只有一行
+        # 另一个连接立刻能读到：说明事务已经提交
+        assert reader.query("SELECT id FROM rt_heartbeat") == [("1",)]
+        age_s = reader.query("SELECT EXTRACT(EPOCH FROM now() - beat_at)::int FROM rt_heartbeat")
+        assert int(age_s[0][0]) < 10          # 心跳刚写，不是上一次留下的旧值
+        # 写心跳的连接已经回到 idle，没有挂着没提交的事务
+        assert reader.query("SELECT state FROM pg_stat_activity "
+                            "WHERE application_name = 'rt_pipeline_log'") == [("idle",)]
+    finally:
+        listener.client.close()
+        reader.close()
 
 
 # ================================================================

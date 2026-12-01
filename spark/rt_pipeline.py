@@ -136,7 +136,7 @@ def build_spark() -> SparkSession:
         # 云端对比压测：缓存 100 → 100,000 个类，每批编译次数 319 → 39，批耗时 −15%。
         # 这里取 2000 已经足够覆盖一批用到的类，内存代价可以忽略（项目报告 M4）。
         .config("spark.sql.codegen.cache.maxEntries", "2000")
-        # 没有新数据时每 5 秒回调一次 onQueryIdle（默认 10 分钟），
+        # 没有新数据时每 5 秒回调一次 onQueryIdle（默认 10 秒），
         # 作业靠它写心跳，告警引擎才能区分"作业停了"和"采集停了"（项目报告 M1）。
         .config("spark.sql.streaming.noDataProgressEventInterval", "5000")
         .getOrCreate()
@@ -663,9 +663,8 @@ class BatchLogListener(StreamingQueryListener):
     def onQueryProgress(self, event) -> None:
         p = event.progress
         phase = self.phases.pop(p.batchId, None)
-        # 空批也要记一行：没有数据时（例如采集器停了）它就是"作业还活着"的心跳，
-        # 告警引擎靠 max(trigger_at) 区分"采集停了"和"流作业停了"。跳过空批的话，
-        # 采集一停就会误报成流作业停止。
+        # 没有数据时 Spark 3.5 不回调这里，心跳由 onQueryIdle 写。
+        # 这里只记有数据的批：空批的 triggerExecution 只有几毫秒，记进来也说明不了作业活着。
         row = {
             "query_id": str(p.id), "batch_id": p.batchId, "trigger_at": p.timestamp,
             "num_input_rows": p.numInputRows,
@@ -682,11 +681,14 @@ class BatchLogListener(StreamingQueryListener):
 
         采集器一停，rt_batch_log 就不再有新行；只按批次时间判断，会把"采集中断"
         误报成"流作业停止"。心跳表的语义是"作业还活着，只是没数据"（项目报告 M1）。
+        必须显式提交（和 log_batch 一样）：连接不开自动提交，不提交的心跳在别的连接里
+        读不到，告警引擎照样判"作业停了"。
         """
         try:
-            self.client.execute(
-                "INSERT INTO rt_heartbeat (id, beat_at) VALUES (1, now()) "
-                "ON CONFLICT (id) DO UPDATE SET beat_at = EXCLUDED.beat_at")
+            with self.client.transaction():
+                self.client.execute(
+                    "INSERT INTO rt_heartbeat (id, beat_at) VALUES (1, now()) "
+                    "ON CONFLICT (id) DO UPDATE SET beat_at = EXCLUDED.beat_at")
         except Exception as e:  # noqa: BLE001 —— 心跳写不进去不影响作业
             print(f"[rt] 写心跳失败（不影响作业）：{e}")
 

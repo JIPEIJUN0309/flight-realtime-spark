@@ -67,7 +67,7 @@
 | ODS | ods_flight_state（现 bronze_flights） | 一次轮询中一架飞机的原始状态 | Kafka (partition, offset) | 流式，按 (partition, offset) 只插入 | 5 秒触发 |
 | DWD | dwd_flight_state（改造自 silver_flights） | 一架飞机在一个快照时刻的清洗后状态，含地面记录 | (icao24, event_time) | 流式 foreachBatch，复用批处理的清洗 SQL；回刷时按时间区间覆盖 | 5 秒 |
 | DWD | dwd_airport_event（新增） | 一次起飞或落地 | (icao24, event_time, event_type) | 流式，按主键只插入 | 5 秒 |
-| DWD | dwd_flight_leg（新增，累积快照） | 一个航段，从首次出现到落地或飞出覆盖 | leg_id | 流式 foreachBatch + MERGE，进行中持续更新 | 5 秒 |
+| DWD | dwd_flight_leg（新增，累积快照） | 一个航段，从首次出现到落地或飞出覆盖 | leg_id | 流式 foreachBatch，每批按主键整段替换（`replace_rows`，范围从本批最早的航段日期起），进行中持续更新 | 5 秒 |
 | DWS | dws_airport_5min（现 gold_airport_5min） | 一个机场一个 5 分钟窗口 | (window_start, airport_iata) | 按时间区间覆盖 | 15 分钟 |
 | DWS | dws_airport_hourly（新增） | 一个机场一个 UTC 小时的起降统计 | (hour_start, airport_iata) | 按时间区间覆盖 | 15 分钟 |
 | ADS | ads_latest_position（改造） | 每架飞机的最新状态 | icao24 | 每批按主键整段替换（`replace_rows`），含“已离开”标记 | 5 秒 |
@@ -75,7 +75,7 @@
 | 服务层 | PostgreSQL 实时表（最新状态、航段、起降事件） | 同上游 | 同上游 | 与湖内写入同一个微批，三张表在一个事务里按主键 upsert | 5 秒 |
 | 服务层 | PostgreSQL 统计表（ADS 5 张 + dq_result） | 同上游 | 同上游 | truncate 后整表写入（非原子，见 README 已知限制） | 15 分钟 |
 
-其余现有表（gold_country_5min、gold_overview_5min、gold_overview_stream 及对应 ADS 表）沿用，只按本文档统一字段名。dwd_flight_state 比现在的 silver_flights 多保留 on_ground 和 squawk 两列，起降判定和应急告警都依赖它们。实时表在同一个微批里同时写湖和 PostgreSQL：湖先写、PG 三张表在一个事务里 upsert，状态明细最后提交，失败就整批从 checkpoint 重放。PG 失败时湖里可能留下 PG 还没有的行，靠实时作业启动时按湖全量对齐补上。两边都按主键幂等，重放不会写重；湖是事实来源。
+其余现有表（gold_country_5min、gold_overview_5min、gold_overview_stream 及对应 ADS 表）沿用，只按本文档统一字段名。dwd_flight_state 比现在的 silver_flights 多保留 on_ground 和 squawk 两列，起降判定和应急告警都依赖它们。实时表在同一个微批里同时写湖和 PostgreSQL：湖里的起降事件、航段、最新状态和 PG 三张表（一个事务，按主键 upsert）同时写，状态明细最后提交，失败就整批从 checkpoint 重放。PG 失败时湖里可能留下 PG 还没有的行，靠实时作业启动时按湖全量对齐补上。两边都按主键幂等，重放不会写重；湖是事实来源。
 
 ## 指标口径
 

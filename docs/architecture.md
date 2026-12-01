@@ -27,17 +27,16 @@ OpenSky REST ──10s──▶ Kafka(flights) ──5s 微批──▶ bronze_f
                                         │
                                         ├──▶ dwd_flight_state（按主键只插入，含地面记录）
                                         │        ├──▶ dwd_airport_event（起降事件，只插入）
-                                        │        └──▶ dwd_flight_leg（航段累积快照，MERGE）
-                                        └──▶ ads_latest_position（每架飞机最新状态，MERGE）
+                                        │        └──▶ dwd_flight_leg（航段累积快照，按主键整段替换）
+                                        └──▶ ads_latest_position（每架飞机最新状态，按主键整段替换）
                                                  │
                                                  └──▶ PostgreSQL 三张表（一个事务）
 ```
 
 - 一个流查询读 Kafka 一次，`foreachBatch` 里做完上面全部写入。Kafka 只读一遍，
   各表靠各自的 checkpoint 保证重放幂等。
-- 触发是 5 秒一次的处理时间触发；采集是 10 秒一轮，所以大约一半的批是空的。
-- 服务层和湖在同一个微批里写，PostgreSQL 先提交：PG 写失败就整批失败、从 checkpoint 重放，
-  湖里不会出现 PG 没有的数据；湖是事实来源，作业每次启动先按湖全量对齐 PG。
+- 触发是 5 秒一次的处理时间触发；采集是 10 秒一轮，没有新数据时不跑空批，只回调 `onQueryIdle` 写心跳。
+- 服务层和湖在同一个微批里写：湖里的起降事件、航段、最新状态和 PG 三张表（一个事务，按主键 upsert）同时写，状态明细最后提交。PG 写失败就整批失败、从 checkpoint 重放；湖是事实来源，作业每次启动先按湖全量对齐 PG。
 - 数据时钟（已处理数据里最晚的快照时间）决定"当前""已离开""航段超时"，不看机器时间。
 
 ### 批链路（每 15 分钟）

@@ -18,6 +18,9 @@ OpenSky → Kafka 生产者（阶段一核心）
   3. 固定节拍轮询。以前是"处理完再睡 POLL_INTERVAL 秒"，每轮实际间隔 = 请求耗时 + 间隔，
      10 秒一轮会变成 11–12 秒一轮，采集完整率（实收轮次 ÷ 应收轮次）先天就到不了 99%。
      现在按 0、10、20 秒……的节拍发请求，请求耗时不会累积。
+  4. Kafka 断了就别再按时要数据。连续 3 轮写不进 Kafka 后改成每 5 分钟试一轮，写进去就
+     回到正常节拍：每次请求都花额度，Kafka 挂着的时候拉回来的数据也存不下
+     （producer_m4.log 里 Kafka 断了 6 个多小时，照常每 30 秒请求，白花 814 credits）。
 """
 
 import os
@@ -47,6 +50,11 @@ POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "30"))  # 采集间隔（秒）
 
 # 每轮最多等多久让消息全部写进 Kafka（秒）。超时按本轮写入失败处理，下一轮照常进行
 FLUSH_TIMEOUT = 15
+
+# Kafka 连着写不进多少轮之后降频（每轮）：Kafka 挂着的时候 OpenSky 照样要扣额度，
+# 降频之后每 KAFKA_RETRY_S 秒试一轮，写进去就回到正常节拍
+KAFKA_FAIL_ROUNDS = 3
+KAFKA_RETRY_S = int(os.getenv("KAFKA_RETRY_S", "300"))
 
 # Bounding box：默认北纬 43–52°、东经 2.5–12.5°（瑞士、德国中南部、法国东部、意大利北部）
 # 面积 90 平方度，每次请求花 2 credits（≤25 平方度花 1，25–100 平方度花 2）
@@ -171,12 +179,15 @@ def fetch_states(tokens: TokenManager) -> dict:
         return None
 
 
-def poll_once(round_no: int, tokens: TokenManager, producer: KafkaProducer) -> None:
-    """拉一次快照，逐条写进 Kafka，并确认这一轮写入的结果。"""
+def poll_once(round_no: int, tokens: TokenManager, producer: KafkaProducer) -> bool | None:
+    """拉一次快照，逐条写进 Kafka，并确认这一轮写入的结果。
+
+    返回 True 写入成功、False 写入失败、None 这一轮没有数据（没写 Kafka，不算成败）。
+    """
     data = fetch_states(tokens)
     if not (data and data.get("states")):
         log(f"[round {round_no}] 本轮无数据（可能该区域此刻航班少或请求失败）")
-        return
+        return None
 
     snapshot_time = data.get("time")
     stats = SendStats()
@@ -194,8 +205,9 @@ def poll_once(round_no: int, tokens: TokenManager, producer: KafkaProducer) -> N
     if stats.failed:
         log(f"[round {round_no}] 警告：{stats.failed}/{stats.sent} 条写入 Kafka 失败，"
               f"最近一次错误：{stats.last_error!r}")
-    else:
-        log(f"[round {round_no}] 已发送 {stats.sent} 条航班记录 → Kafka")
+        return False
+    log(f"[round {round_no}] 已发送 {stats.sent} 条航班记录 → Kafka")
+    return True
 
 
 def run():
@@ -223,17 +235,38 @@ def run():
     signal.signal(signal.SIGTERM, shutdown)
 
     round_no = 0
+    fail_streak = 0          # 连续多少轮写不进 Kafka
+    cadence = POLL_INTERVAL  # 当前节拍，降频/恢复时重新对齐，不补发漏掉的轮
     next_tick = time.monotonic()
     while True:
         round_no += 1
         try:
-            poll_once(round_no, tokens, producer)
+            ok = poll_once(round_no, tokens, producer)
         except KafkaError as e:
-            # Kafka 中途不可用：这一轮算丢失（下游的采集完整率会体现），下一轮照常
-            log(f"[round {round_no}] 写入 Kafka 失败（{type(e).__name__}: {e}），下一轮继续")
+            # Kafka 中途不可用：这一轮算丢失（下游的采集完整率会体现）
+            log(f"[round {round_no}] 写入 Kafka 失败（{type(e).__name__}: {e}）")
+            ok = False
 
-        # 固定节拍：下一轮按计划时间发出，不受这一轮耗时影响
-        next_tick += POLL_INTERVAL
+        if ok is None:
+            # 这一轮没拿到数据，没试过 Kafka：不动连续失败的计数
+            pass
+        elif ok:
+            if fail_streak >= KAFKA_FAIL_ROUNDS:
+                log(f"[round {round_no}] Kafka 恢复，回到每 {POLL_INTERVAL} 秒一轮")
+            fail_streak = 0
+        else:
+            fail_streak += 1
+            if fail_streak == KAFKA_FAIL_ROUNDS:
+                log(f"[round {round_no}] 连续 {fail_streak} 轮写不进 Kafka，"
+                    f"改成每 {KAFKA_RETRY_S} 秒试一轮（不再每 {POLL_INTERVAL} 秒请求 OpenSky，省额度）")
+
+        # 固定节拍：下一轮按计划时间发出，不受这一轮耗时影响。
+        # 节拍变了（降频或恢复）就从现在重新对齐，否则会把之前没发的轮次连发出去
+        interval = KAFKA_RETRY_S if fail_streak >= KAFKA_FAIL_ROUNDS else POLL_INTERVAL
+        if interval != cadence:
+            cadence = interval
+            next_tick = time.monotonic()
+        next_tick += cadence
         delay = next_tick - time.monotonic()
         if delay > 0:
             time.sleep(delay)

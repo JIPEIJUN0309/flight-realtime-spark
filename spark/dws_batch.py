@@ -264,6 +264,7 @@ def compute_hourly(spark: SparkSession, start: str, end: str) -> DataFrame:
 def run(spark: SparkSession, start: str | None = None, end: str | None = None,
         only: str | None = None) -> None:
     _require(spark, DWD_STATE_PATH, "状态明细")
+    user_start = start      # 用户传的区间；整表重建只改各表自己的起点，不改它
     clock = data_clock(spark)
     print("=" * 66)
     print(f"  DWS 批处理：数据时钟 {clock} UTC")
@@ -274,30 +275,28 @@ def run(spark: SparkSession, start: str | None = None, end: str | None = None,
     if only in (None, "5min"):
         first = first_source_time(spark, DWD_STATE_PATH)
         rebuild = _needs_rebuild(spark, "5min")
-        if rebuild and start is not None:
+        if rebuild and user_start is not None:
             raise SystemExit(
                 "[dws] 5 分钟表结构和代码不一致：带 --start/--end 补数会把区间之后的历史删掉。"
                 "先不带区间跑一次整表重建，再补数。")
         if rebuild:
-            start = first
             print("[dws] 5 分钟表结构有变，这次整表重建（区间自动扩到全部历史）")
         s5, e5 = resolve_interval(
-            spark, "airport_5min", "window_start", start, end, clock,
+            spark, "airport_5min", "window_start", first if rebuild else user_start, end, clock,
             WINDOW_MINUTES, LOOKBACK_MINUTES, first)
         tasks.append((s5, e5, "5min"))
     if only in (None, "hourly"):
         _require(spark, DWD_EVENT_PATH, "起降事件表")
         first = first_source_time(spark, DWD_EVENT_PATH)
         rebuild_h = _needs_rebuild(spark, "hourly")
-        if rebuild_h and start is not None:
+        if rebuild_h and user_start is not None:
             raise SystemExit(
                 "[dws] 小时表结构和代码不一致：带 --start/--end 补数会把区间之后的历史删掉。"
                 "先不带区间跑一次整表重建，再补数。")
         if rebuild_h:
-            start = first
             print("[dws] 小时表结构有变，这次整表重建（区间自动扩到全部历史）")
         sh, eh = resolve_interval(
-            spark, "airport_hourly", "hour_start", start, end, clock,
+            spark, "airport_hourly", "hour_start", first if rebuild_h else user_start, end, clock,
             60, LOOKBACK_HOURS * 60, first)
         tasks.append((sh, eh, "hourly"))
 

@@ -252,7 +252,7 @@ Running instructions, the implementation decisions behind the module, and its kn
 
 ### Pipeline Integration
 
-Inference runs in the same batch chain and reuses the serving layer's `MERGE` helper with delete-on-missing semantics, since alerts are recomputed from the full source — changing the model or the threshold has to retire the previous run's rows rather than leave them behind. Results land in `ads_ml_anomaly` next to the existing rule alerts on the same time axis, so the two judgements can be compared directly in SQL (a Grafana table panel over that table is not provisioned by default, because the table only exists after a model has been trained).
+Inference runs in the same batch chain and replaces the whole `ads_ml_anomaly` table on every run (`replace_table`), since alerts are recomputed from the full source — changing the model or the threshold has to retire the previous run's rows rather than leave them behind. Results land in `ads_ml_anomaly` next to the existing rule alerts on the same time axis, so the two judgements can be compared directly in SQL (a Grafana table panel over that table is not provisioned by default, because the table only exists after a model has been trained).
 
 **Training is deliberately not scheduled.** Inference reruns on every batch; training is an occasional model-iteration step that needs a human to read the sweep and decide whether to promote a new model. Scheduling it every 15 minutes would silently swap the production model several times an hour and make any regression impossible to trace.
 

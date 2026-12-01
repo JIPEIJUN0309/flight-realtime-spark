@@ -86,8 +86,8 @@ services:
       resources:
         limits:
           # M3 验收时踩到的坑：4g 在早高峰（每张快照 375 架、每批 5 秒）被 cgroup OOM 杀掉过一次
-          # （memory.events 里 oom_kill=1，驱动进程直接消失）。5g 留出余量；同时把 Grafana 的
-          # 让出虚拟机内存。再往上加要看 Docker Desktop 给虚拟机分配了多少内存
+          # （memory.events 里 oom_kill=1，驱动进程直接消失）。5g 留出余量，剩下的内存留给
+          # Grafana 等其它容器；再往上加要看 Docker Desktop 给虚拟机分配了多少内存
           memory: 5g
 
   # ---------- PostgreSQL（ADS 应用层结果库）----------

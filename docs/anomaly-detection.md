@@ -143,9 +143,9 @@ A missing report *is* a signal — the `gap_ratio` feature exists to detect it. 
 
 Synthetic anomalies modify altitude, speed, position and sampling continuity, and the derived features are then recomputed from scratch. Writing anomalies directly into derived features would hand the model the answer and produce meaningless scores.
 
-### `MERGE` uses delete-on-missing semantics
+### Every run replaces the whole table
 
-Alerts are recomputed from the full source on every run, so the target must mirror the source rather than accumulate. `ml_score.py` passes `sync=True` to the serving layer's `MERGE` helper, which adds `whenNotMatchedBySourceDelete()`. Without it, changing the model or the threshold leaves the previous run's rows behind — the same failure the rule-based alert table hit when its threshold was recalibrated.
+Alerts are recomputed from the full source on every run, so the target must mirror the source rather than accumulate. `ml_score.py` calls the serving layer's `replace_table`, which overwrites `ads_ml_anomaly` with this run's rows. Without it, changing the model or the threshold leaves the previous run's rows behind — the same failure the rule-based alert table hit when its threshold was recalibrated.
 
 ### Training is not scheduled
 

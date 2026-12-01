@@ -69,6 +69,10 @@ def build_spark() -> SparkSession:
         .config("spark.sql.catalog.spark_catalog",
                 "org.apache.spark.sql.delta.catalog.DeltaCatalog")
         .config("spark.sql.shuffle.partitions", "4")
+        # OPTIMIZE 的合并阈值：默认只看小文件，但 bin-packing 会把上次合并好的文件一起重写，
+        # 每天把整个 bronze 重写一遍。设成 64 MB 之后，大于它的文件不再进那次重写
+        # （项目报告 M8，本地实测：默认设置下第二次 OPTIMIZE 连上次合并好的文件一起重写）
+        .config("spark.databricks.delta.optimize.minFileSize", str(64 * 1024 * 1024))
         # VACUUM 的保留期检查：默认不允许低于 7 天。我们用默认值就不需要关，
         # 但保留这行注释，免得有人改成 --retain-hours 24 时被 Delta 拒绝还找不到原因。
         .getOrCreate()
