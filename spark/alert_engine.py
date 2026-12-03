@@ -7,7 +7,7 @@
   P1 流作业停止      rt_batch_log 超过 15 秒没有新批（3 个触发周期）
   P1 采集中断        rt_sync_state 的数据时钟 3 个轮询间隔没往前走（10 秒一轮即 30 秒，管道还活着才算）
   P1 应急代码        ads_latest_position 出现 squawk 7500/7600/7700，同一航段同一代码只报一次
-  P2 实时卡片超时    ads_latest_position 的新鲜度超过 30 秒并持续 1 分钟
+  P2 实时卡片超时    ads_latest_position 的新鲜度超过 30 秒并持续 1 分钟；流作业停止或采集中断时不报
   P2 微批积压        最近 3 个有数据的批耗时都超过 8 秒（ALERT_BACKLOG_MS）
   P2 质量强规则失败  dq_result 最近一次检查里有强规则没过
 
@@ -182,7 +182,9 @@ class AlertEngine:
 
         collect_age = self.collection_age_s()
         # 管道本身停了就不再报采集中断，否则一次故障会响两次
-        if pipeline_ok and collect_age is not None and collect_age > COLLECT_STALL_S:
+        collection_stalled = (pipeline_ok and collect_age is not None
+                              and collect_age > COLLECT_STALL_S)
+        if collection_stalled:
             conditions.append(dict(
                 key="collection_stalled", level="P1", title="采集中断",
                 detail=f"数据时钟 {collect_age:.0f} 秒没有前进（阈值 {COLLECT_STALL_S} 秒），"
@@ -205,7 +207,9 @@ class AlertEngine:
         freshness = self._scalar(
             "SELECT EXTRACT(EPOCH FROM now() - max(event_time))::float FROM ads_latest_position")
         stale = freshness is not None and freshness > CARD_STALE_S
-        if stale:
+        # 流作业停了或采集断了，卡片一定会过期：原因已经由上面的 P1 报了，这里不再重复报，
+        # 一个故障只响一次。卡片超时只兜底"作业在跑、数据也在进，卡片却没更新"的情况
+        if stale and not (stalled or collection_stalled):
             since = self._sick_since.setdefault("card_stale", time.time())
             held = time.time() - since
             if held >= CARD_STALE_HOLD_S:

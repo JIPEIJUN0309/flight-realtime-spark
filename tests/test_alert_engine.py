@@ -214,13 +214,37 @@ def test_dq_strong_failure_raises_alert(engine):
     assert "snapshot_completeness" in detail
 
 
+def stale_card(eng, age=90):
+    """作业在跑、数据时钟也在走，只有卡片没更新（比如服务层没写进去）。"""
+    with eng.conn.cursor() as cur:
+        cur.execute("UPDATE ads_latest_position SET event_time = now() - interval '{} seconds'"
+                    .format(age))
+
+
 def test_card_stale_needs_to_hold_for_a_minute(engine):
-    healthy(engine, data_age=90)
+    healthy(engine)
+    stale_card(engine)
     # 新鲜度已经超了，但持续时间不够：不报
     assert "card_stale" not in keys_of(engine.evaluate())
     # 把"第一次发现"往前推 61 秒，模拟条件已持续
     engine._sick_since["card_stale"] = time.time() - 61
     assert "card_stale" in keys_of(engine.evaluate())
+
+
+def test_card_stale_not_reported_while_a_p1_explains_it(engine):
+    """采集中断、流作业停止时卡片一定过期：只报对应的 P1，不再多响一条 P2。"""
+    healthy(engine, data_age=90)                      # 采集停了，卡片跟着过期
+    engine._sick_since["card_stale"] = time.time() - 61
+    keys = keys_of(engine.evaluate())
+    assert "collection_stalled" in keys and "card_stale" not in keys
+    # 计时也清掉：采集恢复后卡片如果还不更新，要重新攒满 1 分钟才报
+    assert "card_stale" not in engine._sick_since
+
+    healthy(engine, pipeline_age=40, data_age=90)     # 作业停了
+    engine._sick_since["card_stale"] = time.time() - 61
+    keys = keys_of(engine.evaluate())
+    assert "pipeline_stalled" in keys and "card_stale" not in keys
+
 
 def test_idle_heartbeat_keeps_pipeline_alive(engine):
     """采集停了（没有新批次），但作业还在写心跳：不能报"流作业停止"（项目报告 M1）。"""
