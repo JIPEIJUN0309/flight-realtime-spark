@@ -106,6 +106,10 @@ CHECKPOINT_PATH = os.getenv("RT_CHECKPOINT", "/data/checkpoint/rt_pipeline")
 TRIGGER_INTERVAL = os.getenv("RT_TRIGGER_INTERVAL", "5 seconds")
 # 停机后积压很多时，每批最多读这么多条 Kafka 消息（10 秒一轮、每轮约 900 条时约 18 分钟的数据）
 MAX_OFFSETS_PER_TRIGGER = os.getenv("RT_MAX_OFFSETS_PER_TRIGGER", "100000")
+# Kafka 只保留 7 天。作业停了超过 7 天再启动时，checkpoint 里接着读的 offset 可能已经被 Kafka 删掉：
+# 默认 true，报 OffsetOutOfRangeException 退出，不悄悄跳过数据。确认丢的只是停机期间没消费、
+# 已经过期的旧消息后，用 RT_FAIL_ON_DATA_LOSS=false 启动一次，从 Kafka 里最早还在的 offset 接着读
+FAIL_ON_DATA_LOSS = os.getenv("RT_FAIL_ON_DATA_LOSS", "true").strip().lower()
 WRITE_ATTEMPTS = 3
 EPOCH = "1970-01-01 00:00:00"
 # 每批都要提交、又在关键路径上的四张表，checkpoint 间隔从默认 10 次提交改成 50 次，见 ensure_checkpoint_interval
@@ -498,6 +502,10 @@ class RealtimeBatch:
             # ---- 1. bronze：后台从 Kafka 读这一批（读一次存下来），按 offset 只插入；状态明细提交之前等它写完 ----
             def write_bronze():
                 raw, o = cache.stats(batch_df, F.min("offset").alias("o_min"), F.max("offset").alias("o_max"))
+                if o["_n"] == 0:
+                    # 这批的 offset 在 Kafka 里已经过期、被跳过了（RT_FAIL_ON_DATA_LOSS=false），没有要写的行；
+                    # 不判断的话下面的条件会变成 BETWEEN None AND None
+                    return 0, 0.0
                 took = append_new(spark, raw, BRONZE_PATH, ("partition", "offset"),
                                   f"`offset` BETWEEN {o['o_min']} AND {o['o_max']}", self.txn("bronze", batch_id))
                 return o["_n"], took
@@ -728,6 +736,11 @@ def run_stream(spark: SparkSession, available_now: bool) -> None:
           f"数据时钟 {clock} UTC，耗时 {time.time() - started:.1f} 秒")
 
     # ---- 流 ----
+    if FAIL_ON_DATA_LOSS not in ("true", "false"):
+        sys.exit(f"[rt] RT_FAIL_ON_DATA_LOSS 只能是 true 或 false，现在是 {FAIL_ON_DATA_LOSS!r}")
+    if FAIL_ON_DATA_LOSS == "false":
+        print("[rt] RT_FAIL_ON_DATA_LOSS=false：Kafka 里已经过期的 offset 会跳过、不报错。"
+              "只在作业停机超过 7 天、确认丢的是过期旧消息时用这一次，之后按平常的命令启动")
     offsets = starting_offsets(spark)
     stream = to_bronze(
         spark.readStream.format("kafka")
@@ -735,6 +748,7 @@ def run_stream(spark: SparkSession, available_now: bool) -> None:
         .option("subscribe", KAFKA_TOPIC)
         .option("startingOffsets", offsets)
         .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
+        .option("failOnDataLoss", FAIL_ON_DATA_LOSS)
         .load()
     )
     batch = RealtimeBatch(airports, specs, clock, pg)
