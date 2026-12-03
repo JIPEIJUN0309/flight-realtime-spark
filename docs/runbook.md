@@ -9,7 +9,7 @@
 - 启动采集器：`python ingestion/opensky_producer.py`
 - 启动实时作业（M3 起一个作业写完 ODS、状态明细、起降事件、航段、最新状态和 PostgreSQL）：`docker exec -it spark /opt/spark/bin/spark-submit --driver-memory 2g /opt/spark/work-dir/jobs/rt_pipeline.py`
 - 不要再同时开 `ods_bronze.py`、`dwd_state.py`、`dwd_event_leg.py` 的常驻流：它们会重复写同几张表（`ods_bronze.py` 是直接追加，会让同一条消息进 bronze 两次）
-- 收工：Ctrl+C 停掉采集器和实时作业，再 `docker compose stop`。不演示时把 `.env` 的 `POLL_INTERVAL` 改回 30，然后 `docker compose up -d spark` 重建容器，再重启告警引擎
+- 收工：先 Ctrl+C 停采集器，等实时作业不再出新批次，再 Ctrl+C 停作业，最后 `docker compose stop`。顺序不能反：作业先停的话，采集器之后写进 Kafka 的消息没人读，Kafka 只留 7 天，过期了下次启动会报 offset 过期（见故障场景 8）。不演示时把 `.env` 的 `POLL_INTERVAL` 改回 30，然后 `docker compose up -d --no-deps spark` 重建容器（`--no-deps` 只重建 spark，不动 Kafka 和 PostgreSQL），再重启告警引擎
 
 ### 看板
 
@@ -40,6 +40,7 @@
 - 输出想同时存成文件（事后看每批耗时、出错时看报错）：`docker exec -it spark bash -c "/opt/spark/bin/spark-submit --driver-memory 2g /opt/spark/work-dir/jobs/rt_pipeline.py 2>&1 | tee -i /opt/spark/work-dir/jobs/rt.log"`，文件在仓库的 `spark\rt.log`（`*.log` 被 git 忽略）。`tee -i` 不理 Ctrl+C，停作业时日志能写完整
 - 停止：在作业窗口按 Ctrl+C，或者 `docker exec spark pkill -f rt_pipeline.py`。作业先提示“等正在写的这一批写完再停”，写完后停掉查询、打印“已停止”再退出，不会停在一批写到一半的地方；急着停就再按一次 Ctrl+C，立即退出，没写完的那一批重启后从 checkpoint 整批重放（各表写入都幂等）。没加 `-it` 时在窗口里按 Ctrl+C 或关掉窗口，停的只是 docker 命令，容器里的作业还在跑，要用 pkill
 - 同一时间只能开一个实时作业：启动时发现容器里已有一个就退出，并提示上面的停止命令
+- 作业停了超过 7 天再启动，第一批可能报 `OffsetOutOfRangeException`：Kafka 里没读过的旧消息已经过期删掉了。处理见故障场景 8（环境变量 `RT_FAIL_ON_DATA_LOSS`，默认 true）
 - 对账：先停采集器，等作业不再出新批次，Ctrl+C 停掉作业，再 `docker exec spark /opt/spark/bin/spark-submit /opt/spark/work-dir/jobs/rt_pipeline.py verify --start "2026-10-20 08:00" --end "2026-10-20 10:00"`（UTC）。依次比状态明细、起降事件与航段（按区间）、最新状态（全表）、PostgreSQL 与湖（全表），四项都“通过”、退出码为 0 才算通过
 - Grafana 地图底图用 Esri 的深灰底图（`services.arcgisonline.com`，不需要 key）。Grafana 默认的 CARTO 底图从 2026-08 起不带 API key 只返回“API KEY REQUIRED”水印。改了看板文件后要在浏览器里按 F5 重新加载页面，右上角的 Refresh 只重新查数据；Esri 底图也打不开时，在面板编辑里把底图换成 Open Street Map
 - 批耗时和延迟记在 PostgreSQL：`rt_batch_log`（每批，Spark 统计的整批耗时和各段耗时）、`rt_sync_log`（每次同步，处理延迟）；Grafana 下方“链路监控”就是画的这两张表
@@ -113,7 +114,7 @@ Airflow：
 
 - 手动跑一段：`docker exec -it spark /opt/spark/bin/spark-submit /opt/spark/work-dir/jobs/dq_checks.py --start "2026-10-20 00:00" --end "2026-10-20 06:00"`。不加 `--fail-on-strong` 时只记录、不失败，排查用这个
 - 结果：Delta 的 `/data/delta/dq_result`（按天分区，保留历史），PostgreSQL 的 `dq_result`（每次覆盖，给告警引擎和看板查）
-- 完整性规则的分母按 `DQ_POLL_INTERVAL` 算：`docker-compose.yml` 已经从 `.env` 的 `POLL_INTERVAL` 把它传进容器，改采集频率只要改 `.env` 一个地方；采集范围改了同步 `BBOX_*`。改完 `.env` 要 `docker compose up -d spark` 重建容器才生效（`restart` 不会重新读环境变量），再重启告警引擎；停采时段（相邻两张快照相隔超过 3 个轮询间隔）不计入应收，detail 写停采几段、共几分钟，整段停采时这条不写结果
+- 完整性规则的分母按 `DQ_POLL_INTERVAL` 算：`docker-compose.yml` 已经从 `.env` 的 `POLL_INTERVAL` 把它传进容器，改采集频率只要改 `.env` 一个地方；采集范围改了同步 `BBOX_*`。改完 `.env` 要 `docker compose up -d --no-deps spark` 重建容器才生效（`restart` 不会重新读环境变量），再重启告警引擎；停采时段（相邻两张快照相隔超过 3 个轮询间隔）不计入应收，detail 写停采几段、共几分钟，整段停采时这条不写结果
 - 某条弱规则一直不过：先看 `detail` 里的数字，再对照 `docs/requirements.md` 的阈值；调阈值属于改口径，先改文档
 
 告警引擎（`alert_engine.py`）是一个常驻的 Python 进程，每 15 秒查一次 PostgreSQL：
@@ -126,6 +127,8 @@ docker exec spark pkill -f alert_engine.py                                  # �
 
 - 推送：`docker-compose.yml` 里给 spark 服务加 `ALERT_WEBHOOK_URL`（飞书/钉钉机器人地址）和 `ALERT_WEBHOOK_KIND`（`feishu` / `dingtalk`），不配就只写库和日志
 - 作业存活判定：实时作业没有新数据时会回调 `onQueryIdle` 写一条心跳到 `rt_heartbeat`；引擎取"最近一批"和"心跳"里更新的那个，所以采集停了报的是「采集中断」而不是「流作业停止」
+- 一个故障只响一次：流作业停止时不报采集中断；流作业停止或采集中断期间也不报卡片超时（卡片一定会过期，原因已经由 P1 报了）。卡片超时只兜底“作业在跑、数据也在进，卡片却没更新”的情况（2026-12-03 起）
+- 同一时间只开一个告警引擎：启动前先 `docker exec spark pgrep -af alert_engine` 看一眼，已经有了就不要再启动，两个引擎会把同一条告警各报一遍。多开了就 `pkill` 全停，再启动一个
 - 应急代码告警不自动关闭：确认后执行 `docker exec spark python3 /opt/spark/work-dir/jobs/alert_engine.py --ack <告警编号>`，下一轮会标成已恢复；同一航段同一个代码在整个历史里只推一次
 - 告警记录：`SELECT * FROM alert_event ORDER BY fired_at DESC LIMIT 20`；未恢复的告警 `cleared_at IS NULL`
 - 规则和阈值见 `docs/requirements.md`「告警规则」，代码里的常量在 `spark/alert_engine.py` 顶部
@@ -190,6 +193,15 @@ docker exec spark pkill -f alert_engine.py                                  # �
 - 预防：作业启动时检查容器里有没有另一个实时作业；追加带 Delta 事务标识（流式查询 id + 表、批号），同一批提交两次时 Delta 跳过第二次
 - 演练记录：见验收记录 2026-10-20
 
+### 8. 作业停了超过 7 天，Kafka 里的 offset 已经过期
+
+- 现象：实时作业启动后第一批就退出，报 `OffsetOutOfRangeException: Fetch position FetchPosition{offset=…} is out of range for partition flights-0`
+- 原因：作业停下后采集器又往 Kafka 写了一段，这些消息没人读；Kafka 只保留 7 天，过期后被删掉，checkpoint 里接着读的 offset 在 Kafka 里已经找不到了。作业默认（`failOnDataLoss=true`）直接退出，不悄悄跳过数据
+- 定位：`docker exec kafka kafka-get-offsets --bootstrap-server localhost:9092 --topic flights --time -2` 看最早还在的 offset。它**大于**报错里的 offset，说明只是旧消息过期了；如果小于，说明 topic 被重建过、offset 从头编号，**不要**按下面的办法跳过（新消息的 offset 会和 bronze 里的旧行撞主键、被当成重复丢掉），先停下来排查
+- 恢复：确认是过期后，带开关启动一次：`docker exec -e RT_FAIL_ON_DATA_LOSS=false -it spark bash -c "/opt/spark/bin/spark-submit --driver-memory 2g /opt/spark/work-dir/jobs/rt_pipeline.py 2>&1 | tee -i /opt/spark/work-dir/jobs/rt.log"`。重放的那一批如果整批都过期，会显示“读入 0 条，清洗后为空，只写了 bronze”，之后正常追积压。以后按平常的命令启动，不带开关
+- 预防：收工时先停采集器，等作业把 Kafka 里的消息处理完再停作业
+- 记录：2026-12-01 作业停了 39 天后启动。checkpoint 指向 2,578,339，Kafka 最早还在的是 2,579,032，过期了 693 条（10-23 作业停下后采集器写进来的）。带开关启动一次，过期的那一批读入 0 条，下一批追上 7,659 条积压。第一次带开关启动时还撞上空批写 bronze 的条件变成 `BETWEEN None AND None` 而报错，已修：空批直接跳过
+
 ## 验收记录
 
 | 日期 | 里程碑 | 验证 | 结果 |
@@ -240,3 +252,7 @@ docker exec spark pkill -f alert_engine.py                                  # �
 | 2026-10-21 | M6 | runbook 故障场景 | 1–4 有演练记录（强杀、采集中断、批任务重跑、PG 宕机），5–6 写明为什么不适用；7 沿用 M3 的记录 |
 | 2026-10-21 | M6 | 应急代码告警演练 | 向 `flights` 主题注入一条 `icao24=000000`、squawk 7700 的测试报文（一架新飞机，切出航段 `000000_1792597202`），**07:40:58 写入 P1「应急代码」**；再注入同一航段同一代码的报文，`alert_event` 里仍然只有 1 条（按航段去重生效）。测试飞机 1 分钟后被标记“已离开”，不再出现在看板上 |
 | 2026-10-21 | M6 | PG 宕机演练中发现并修掉的问题 | 告警引擎的重连写在 `except` 里，数据库还没起来时重连自己抛异常，会把整个引擎带退出（演练后才发现引擎已经死在 07:36）。改成重连再包一层 try，失败就 10 秒后重试 |
+| 2026-12-01 | ADR 0008 | 正常采集时的质量检查（`dq_checks.py --start "2026-12-01 03:30" --end "2026-12-01 03:40" --fail-on-strong`） | 强规则全部通过，退出码 0；完整率实收 57 轮 / 应收 60 轮（OpenSky 偶尔连续两次返回同一张快照，重复的只算一轮），说明里没有“停采”，和改前的算法结果一样 |
+| 2026-12-03 | ADR 0008 | **停采 10 分钟演练**（10 秒一轮） | 最后一张快照 05:26:22 UTC，**05:26:57 写入 P1「采集中断」**（35 秒），整个停采期间没有出现「流作业停止」（M1 空闲心跳生效）；05:37:20 新快照进来，05:37:28 自动关闭。随后 `dq_checks.py --start "2026-12-03 05:22" --end "2026-12-03 05:43" --fail-on-strong` 退出码 0，完整率“实收 60 轮 / 应收 61 轮；停采 1 段共 10.8 分钟不计”（按改前的算法是 60/126，会判强规则失败、拦住 ADS） |
+| 2026-12-03 | ADR 0008 | 停采期间的卡片超时 | 演练中同时响了 P2「实时卡片超时」（05:27:57 UTC），和 P1 是同一个原因。改为流作业停止或采集中断期间不报卡片超时（告警引擎、需求文档、单测），`tests/test_alert_engine.py` 12 个在 PostgreSQL 16 上全部通过，新增的那个用改前的引擎跑会失败。线上重启引擎后，05:59:26 新引擎在「流作业停止」P1 还开着时把卡片超时关掉了 |
+| 2026-12-03 | ADR 0008 | **30 秒轮询不误报**（`.env` 改 `POLL_INTERVAL=30`，`docker compose up -d --no-deps spark` 后 `DQ_POLL_INTERVAL=30`，06:01 UTC 起跑 15 分钟） | 采集中断阈值变成 3 × 30 = 90 秒，期间没有任何新告警（改前阈值写死 30 秒，30 秒轮询时两张快照之间就会超过它） |
